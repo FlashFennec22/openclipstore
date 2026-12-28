@@ -1,0 +1,18 @@
+# Licenses accepted in dependencies, in order of preference where there's a choice.
+# All are permissive. If a new dependency needs another one, generation fails:
+# read that license before adding it here.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSL-1.0", # Boost Software License, not the Business Source License
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    # The fonts embedded in the .exe
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+targets = ["x86_64-pc-windows-msvc"]
+# Only list what goes into the .exe.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

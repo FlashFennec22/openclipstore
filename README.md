@@ -49,3 +49,10 @@ Needs [Rust](https://rustup.rs) with the MSVC build tools.
 ## License
 
 [MIT](LICENSE)
+
+The licenses of everything built into the `.exe` are in
+[THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt). Include that file when you
+share the `.exe`, and regenerate it after changing dependencies, using
+[cargo-about](https://github.com/EmbarkStudios/cargo-about):
+
+    cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.txt
