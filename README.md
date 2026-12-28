@@ -45,3 +45,7 @@ Needs [Rust](https://rustup.rs) with the MSVC build tools.
     cargo build --release      # target\release\openclipstore.exe
     cargo test
 
+
+## License
+
+[MIT](LICENSE)
