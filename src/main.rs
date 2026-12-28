@@ -19,31 +19,16 @@ fn data_dir() -> PathBuf {
         .join("OpenClipStore")
 }
 
-/// A clipboard: a dark rounded board, a light sheet and a clip.
 fn icon() -> egui::IconData {
-    let inside = |x: i32, y: i32, [x0, y0, x1, y1]: [i32; 4], r: i32| {
-        let dx = (x0 + r - x).max(x - (x1 - r)).max(0);
-        let dy = (y0 + r - y).max(y - (y1 - r)).max(0);
-        x >= x0 && x <= x1 && y >= y0 && y <= y1 && dx * dx + dy * dy <= r * r
-    };
-    let mut rgba = Vec::with_capacity(64 * 64 * 4);
-    for y in 0..64 {
-        for x in 0..64 {
-            rgba.extend(if inside(x, y, [22, 2, 41, 14], 4) {
-                [245, 178, 62, 255]
-            } else if inside(x, y, [16, 14, 47, 54], 2) {
-                [246, 247, 250, 255]
-            } else if inside(x, y, [9, 7, 54, 61], 7) {
-                [47, 111, 208, 255]
-            } else {
-                [0; 4]
-            });
-        }
-    }
+    let ico = include_bytes!("../assets/icon.ico");
+    let img = image::load_from_memory(ico)
+        .expect("the icon is valid")
+        .into_rgba8();
+    let (width, height) = img.dimensions();
     egui::IconData {
-        rgba,
-        width: 64,
-        height: 64,
+        rgba: img.into_raw(),
+        width,
+        height,
     }
 }
 

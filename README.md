@@ -45,6 +45,10 @@ Needs [Rust](https://rustup.rs) with the MSVC build tools.
     cargo build --release      # target\release\openclipstore.exe
     cargo test
 
+To make the installer, build the release and compile the script with
+[Inno Setup 6](https://jrsoftware.org/isinfo.php). It ends up in `target\installer`.
+
+    iscc installer\openclipstore.iss
 
 ## License
 
