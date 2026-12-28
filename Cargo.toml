@@ -1,0 +1,22 @@
+[package]
+name = "openclipstore"
+version = "0.1.0"
+edition = "2024"
+description = "A clipboard store for Windows 11 with optional password encryption"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "system_fonts"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
+clipboard-win = { version = "5.5.1", features = ["std"] }
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+getrandom = "0.4.4"
+zeroize = "1.9.2"
+
+# Key derivation and image decoding are unusably slow without optimisation.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true
