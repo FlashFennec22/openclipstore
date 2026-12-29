@@ -166,30 +166,40 @@ fn copy(dir: &Path, id: u64, content: &Content, private: bool) -> Result<(), Str
     // Prepare everything before opening, to hold the clipboard only briefly.
     let mut data: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut file = None;
-    if let Content::Image(bytes) = content {
-        let img = media::decode_still(bytes).ok_or("This image is damaged.")?;
-        let format = media::format_of(bytes);
-        let original = match format {
-            Some(ImageFormat::Gif) => Some("GIF"),
-            Some(ImageFormat::Jpeg) => Some("JFIF"),
-            Some(ImageFormat::WebP) => Some("image/webp"),
-            _ => None,
-        };
-        if let Some(f) = original.and_then(named) {
-            data.push((f, bytes.to_vec()));
+    match content {
+        Content::Image(bytes) => {
+            let img = media::decode_still(bytes).ok_or("This image is damaged.")?;
+            let format = media::format_of(bytes);
+            let original = match format {
+                Some(ImageFormat::Gif) => Some("GIF"),
+                Some(ImageFormat::Jpeg) => Some("JFIF"),
+                Some(ImageFormat::WebP) => Some("image/webp"),
+                _ => None,
+            };
+            if let Some(f) = original.and_then(named) {
+                data.push((f, bytes.to_vec()));
+            }
+            let png = match format {
+                Some(ImageFormat::Png) => Some(bytes.to_vec()),
+                _ => media::encode_png(&img),
+            };
+            if let (Some(f), Some(png)) = (named("PNG"), png) {
+                data.push((f, png));
+            }
+            data.push((formats::CF_DIB, media::to_dib(&img)));
+            // Bitmaps can't move. Chat apps and Explorer accept animations as files.
+            if !private && media::is_animated(bytes) {
+                file = Some(write_file(dir, id, bytes).map_err(|e| e.to_string())?);
+            }
         }
-        let png = match format {
-            Some(ImageFormat::Png) => Some(bytes.to_vec()),
-            _ => media::encode_png(&img),
-        };
-        if let (Some(f), Some(png)) = (named("PNG"), png) {
-            data.push((f, png));
+        Content::RichText(doc) => {
+            if let Some(f) = named("HTML Format") {
+                let mut html = doc.to_cf_html().into_bytes();
+                html.push(0);
+                data.push((f, html));
+            }
         }
-        data.push((formats::CF_DIB, media::to_dib(&img)));
-        // Bitmaps can't move. Chat apps and Explorer accept animations as files.
-        if !private && media::is_animated(bytes) {
-            file = Some(write_file(dir, id, bytes).map_err(|e| e.to_string())?);
-        }
+        Content::Text(_) => {}
     }
 
     let failed = |e| format!("Could not write to the clipboard: {e}");
@@ -198,8 +208,10 @@ fn copy(dir: &Path, id: u64, content: &Content, private: bool) -> Result<(), Str
     if private && let Some(f) = named("ExcludeClipboardContentFromMonitorProcessing") {
         raw::set_without_clear(f, &[1]).map_err(failed)?;
     }
-    if let Content::Text(text) = content {
-        raw::set_string_with(text, NoClear).map_err(failed)?;
+    match content {
+        Content::Text(text) => raw::set_string_with(text, NoClear).map_err(failed)?,
+        Content::RichText(doc) => raw::set_string_with(&doc.text, NoClear).map_err(failed)?,
+        Content::Image(_) => {}
     }
     if let Some(path) = file {
         raw::set_file_list_with(&[path], NoClear).map_err(failed)?;
@@ -254,6 +266,16 @@ mod tests {
         let text = Content::Text("línea 1\r\nline 2 😀".into());
         copy(&dir, 1, &text, false).unwrap();
         assert_eq!(pasted(), text);
+
+        let mut rich = crate::richtext::RichTextDoc::new("hello bold", vec![]);
+        rich.modify_range(6, 10, |s| s.bold = true);
+        copy(&dir, 3, &Content::RichText(rich.into()), false).unwrap();
+        assert_eq!(read_text().as_deref(), Some("hello bold"));
+        let clip = open().unwrap();
+        let html_bytes = read(named("HTML Format").unwrap()).unwrap();
+        drop(clip);
+        let html = String::from_utf8_lossy(&html_bytes);
+        assert!(html.contains("<strong>bold</strong>"));
 
         let gif = Content::Image(media::tests::gif(3).into());
         for private in [false, true] {
