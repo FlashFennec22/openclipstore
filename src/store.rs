@@ -16,6 +16,8 @@ use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
 
+use crate::richtext::RichTextDoc;
+
 const MAGIC: &[u8; 8] = b"OCSTORE1";
 const PLAIN: u8 = 0;
 const SEALED: u8 = 1;
@@ -30,6 +32,8 @@ pub enum Content {
     Text(Arc<str>),
     /// An encoded image file, kept byte for byte as it was received.
     Image(Arc<[u8]>),
+    /// Formatted rich text created in the editor.
+    RichText(Arc<RichTextDoc>),
 }
 
 impl Content {
@@ -37,6 +41,7 @@ impl Content {
         match self {
             Content::Text(t) => t.len(),
             Content::Image(b) => b.len(),
+            Content::RichText(d) => d.approx_bytes(),
         }
     }
 }
@@ -133,17 +138,42 @@ pub fn unlock(sealed: &[u8], password: &str) -> Result<(Vec<Item>, Vault), Strin
 }
 
 fn encode(items: &[Item], vault: Option<&Vault>) -> Result<Vec<u8>, String> {
-    let payload_len = 8 + items.iter().map(|i| 25 + i.content.len()).sum::<usize>();
-    let write_payload = |out: &mut Vec<u8>| {
-        out.extend((items.len() as u64).to_le_bytes());
-        for item in items {
+    enum Encoded<'a> {
+        Borrowed(&'a [u8]),
+        Owned(Vec<u8>),
+    }
+    impl Encoded<'_> {
+        fn as_slice(&self) -> &[u8] {
+            match self {
+                Encoded::Borrowed(b) => b,
+                Encoded::Owned(v) => v,
+            }
+        }
+    }
+    let encoded_items: Vec<(u64, u64, u8, Encoded<'_>)> = items
+        .iter()
+        .map(|item| {
             let (kind, data) = match &item.content {
-                Content::Text(t) => (0, t.as_bytes()),
-                Content::Image(b) => (1, &b[..]),
+                Content::Text(t) => (0, Encoded::Borrowed(t.as_bytes())),
+                Content::Image(b) => (1, Encoded::Borrowed(&b[..])),
+                Content::RichText(doc) => (2, Encoded::Owned(doc.encode_bytes())),
             };
-            out.extend(item.id.to_le_bytes());
-            out.extend(item.created.to_le_bytes());
-            out.push(kind);
+            (item.id, item.created, kind, data)
+        })
+        .collect();
+
+    let payload_len = 8
+        + encoded_items
+            .iter()
+            .map(|(_, _, _, d)| 25 + d.as_slice().len())
+            .sum::<usize>();
+    let write_payload = |out: &mut Vec<u8>| {
+        out.extend((encoded_items.len() as u64).to_le_bytes());
+        for (id, created, kind, data) in &encoded_items {
+            let data = data.as_slice();
+            out.extend(id.to_le_bytes());
+            out.extend(created.to_le_bytes());
+            out.push(*kind);
             out.extend((data.len() as u64).to_le_bytes());
             out.extend(data);
         }
@@ -201,6 +231,7 @@ fn parse(payload: &[u8]) -> Option<Vec<Item>> {
         let content = match kind {
             0 => Content::Text(std::str::from_utf8(data).ok()?.into()),
             1 => Content::Image(data.into()),
+            2 => Content::RichText(Arc::new(RichTextDoc::decode_bytes(data)?)),
             _ => return None,
         };
         items.push(Item {
@@ -261,6 +292,8 @@ mod tests {
     use super::*;
 
     fn items() -> Vec<Item> {
+        let mut rich = RichTextDoc::new("bold note", vec![]);
+        rich.modify_range(0, 4, |s| s.bold = true);
         vec![
             Item {
                 id: 7,
@@ -276,6 +309,11 @@ mod tests {
                 id: 3,
                 created: 3,
                 content: Content::Text("".into()),
+            },
+            Item {
+                id: 11,
+                created: 4,
+                content: Content::RichText(Arc::new(rich)),
             },
         ]
     }

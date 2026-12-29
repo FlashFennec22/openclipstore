@@ -5,6 +5,7 @@ mod clipboard;
 mod media;
 #[cfg(test)]
 mod private_clipboard;
+mod richtext;
 mod store;
 
 use eframe::egui;

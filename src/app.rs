@@ -8,14 +8,17 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CursorIcon, FontId, Key, Layout, Rect, RichText, Sense, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Ui, ViewportCommand, WidgetInfo, pos2,
-    text::LayoutJob, vec2,
+    self, Align, Align2, Color32, CursorIcon, FontFamily, FontId, Key, Layout, Rect, RichText,
+    Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, ViewportCommand, WidgetInfo,
+    pos2, text::LayoutJob, vec2,
 };
 use zeroize::Zeroizing;
 
 use crate::clipboard::{self, Reply, Request};
 use crate::media::{self, Preview};
+use crate::richtext::{
+    self, BOLD_FONT_FAMILY, COLOR_PALETTE, EditorState, RichTextDoc, TextSize, char_idx_to_byte,
+};
 use crate::store::{self, Content, Item, LoadError, Loaded, SaveJob, Vault};
 
 const CARD_HEIGHT: f32 = 124.0;
@@ -100,12 +103,15 @@ pub struct App {
     copied: Option<(u64, f64)>,
     /// The item whose delete button was clicked once.
     confirm_delete: Option<u64>,
+    /// Collapsible bottom rich text editor state.
+    editor: EditorState,
     /// Held for as long as the app runs, so a second copy can't overwrite the store.
     _lock: Option<File>,
 }
 
 impl App {
     pub fn new(ctx: &egui::Context, dir: PathBuf) -> Self {
+        richtext::install_fonts(ctx);
         ctx.all_styles_mut(|s| {
             s.spacing.button_padding = vec2(10.0, 5.0);
             s.spacing.item_spacing = vec2(8.0, 8.0);
@@ -147,6 +153,7 @@ impl App {
             status_is_error: false,
             copied: None,
             confirm_delete: None,
+            editor: EditorState::default(),
             _lock: None,
         };
         app.start();
@@ -351,19 +358,35 @@ impl App {
     // ---- Input ----
 
     /// Whether Ctrl+V belongs to a password field rather than the list.
-    fn typing(&self) -> bool {
+    fn typing_password(&self) -> bool {
         matches!(self.dialog, Some(Dialog::SetPassword { .. }))
             || matches!(self.screen, Screen::Locked { .. })
     }
 
-    /// Turns Ctrl+V into a text paste for password fields.
+    /// Whether Ctrl+V belongs to the bottom rich text editor.
+    fn typing_editor(&self) -> bool {
+        matches!(self.screen, Screen::Open)
+            && self.dialog.is_none()
+            && self.editor.open
+            && self.editor.has_focus
+    }
+
+    /// Turns Ctrl+V into a text paste for password fields and the rich text editor.
     fn translate_input(&self, raw: &mut egui::RawInput) {
-        if self.typing() {
+        if self.typing_password() {
             for event in &mut raw.events {
                 if is_paste(event)
                     && let Some(text) = clipboard::read_text()
                 {
                     *event = egui::Event::Paste(text.trim_end_matches(['\r', '\n']).into());
+                }
+            }
+        } else if self.typing_editor() {
+            for event in &mut raw.events {
+                if is_paste(event)
+                    && let Some(text) = clipboard::read_text()
+                {
+                    *event = egui::Event::Paste(text.replace("\r\n", "\n"));
                 }
             }
         }
@@ -374,8 +397,13 @@ impl App {
         self.receive();
 
         if matches!(self.screen, Screen::Open) && self.dialog.is_none() {
+            let paste_to_list = !self.typing_editor();
             let (pastes, files) = self.ctx.input(|i| {
-                let pastes = i.events.iter().filter(|e| is_paste(e)).count();
+                let pastes = if paste_to_list {
+                    i.events.iter().filter(|e| is_paste(e)).count()
+                } else {
+                    0
+                };
                 let files = i.raw.dropped_files.iter().map(|f| f.path().to_owned());
                 (pastes, files.collect::<Vec<_>>())
             });
@@ -562,6 +590,7 @@ impl App {
                 });
             });
         });
+        self.draw_editor_drawer(ui, bar);
         egui::CentralPanel::default().show(ui, |ui| {
             if self.items.is_empty() {
                 ui.vertical_centered(|ui| {
@@ -578,6 +607,271 @@ impl App {
                     .rect_stroke(ui.max_rect(), 8.0, stroke, StrokeKind::Inside);
             }
         });
+    }
+
+    fn draw_editor_drawer(&mut self, ui: &mut Ui, frame: egui::Frame) {
+        let mut submit = false;
+        egui::Panel::bottom("editor").frame(frame).show(ui, |ui| {
+            // Header row: toggle button + actions when expanded.
+            ui.horizontal(|ui| {
+                let toggle_label = if self.editor.open {
+                    "▾ Rich text editor"
+                } else {
+                    "▸ Rich text editor"
+                };
+                if ui
+                    .add(egui::Button::new(toggle_label).frame(false))
+                    .clicked()
+                {
+                    self.editor.open = !self.editor.open;
+                    if self.editor.open {
+                        self.editor.request_focus = true;
+                    } else {
+                        self.editor.has_focus = false;
+                    }
+                }
+                if !self.editor.open {
+                    if !self.editor.doc.is_empty() {
+                        ui.weak("(draft)");
+                    }
+                    return;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let has_text = !self.editor.doc.is_empty();
+                    let add_btn = egui::Button::new("Add to store");
+                    if ui
+                        .add_enabled(has_text, add_btn)
+                        .on_hover_text("Ctrl+Enter")
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                    if ui
+                        .add_enabled(has_text, egui::Button::new("Clear"))
+                        .clicked()
+                    {
+                        self.editor.clear();
+                        self.editor.request_focus = true;
+                    }
+                });
+            });
+
+            if !self.editor.open {
+                return;
+            }
+
+            ui.add_space(4.0);
+
+            // Handle keyboard shortcuts while the editor has focus.
+            if self.editor.has_focus && self.dialog.is_none() {
+                let (b, i, u, enter) = ui.input_mut(|inp| {
+                    let b = inp.consume_key(egui::Modifiers::COMMAND, Key::B);
+                    let i = inp.consume_key(egui::Modifiers::COMMAND, Key::I);
+                    let u = inp.consume_key(egui::Modifiers::COMMAND, Key::U);
+                    let enter = inp.consume_key(egui::Modifiers::COMMAND, Key::Enter);
+                    (b, i, u, enter)
+                });
+                if b {
+                    self.editor.toggle_bold();
+                }
+                if i {
+                    self.editor.toggle_italic();
+                }
+                if u {
+                    self.editor.toggle_underline();
+                }
+                if enter && !self.editor.doc.is_empty() {
+                    submit = true;
+                }
+            }
+
+            // Formatting toolbar.
+            let active = self.editor.active_style();
+            let mut refocus = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().button_padding = vec2(6.0, 3.0);
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+
+                let bold_text = RichText::new("B").family(FontFamily::Name(BOLD_FONT_FAMILY.into()));
+                if ui
+                    .add(egui::Button::new(bold_text).selected(active.bold))
+                    .on_hover_text("Bold (Ctrl+B)")
+                    .clicked()
+                {
+                    self.editor.toggle_bold();
+                    refocus = true;
+                }
+                if ui
+                    .add(egui::Button::new(RichText::new("I").italics()).selected(active.italic))
+                    .on_hover_text("Italic (Ctrl+I)")
+                    .clicked()
+                {
+                    self.editor.toggle_italic();
+                    refocus = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("U").underline())
+                            .selected(active.underline),
+                    )
+                    .on_hover_text("Underline (Ctrl+U)")
+                    .clicked()
+                {
+                    self.editor.toggle_underline();
+                    refocus = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("S").strikethrough())
+                            .selected(active.strikethrough),
+                    )
+                    .on_hover_text("Strikethrough")
+                    .clicked()
+                {
+                    self.editor.toggle_strikethrough();
+                    refocus = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("</>").monospace()).selected(active.code),
+                    )
+                    .on_hover_text("Code")
+                    .clicked()
+                {
+                    self.editor.toggle_code();
+                    refocus = true;
+                }
+
+                ui.separator();
+
+                for (label, size) in [
+                    ("Sm", TextSize::Small),
+                    ("Norm", TextSize::Normal),
+                    ("H", TextSize::Heading),
+                ] {
+                    if ui
+                        .add(egui::Button::new(label).selected(active.size == size))
+                        .on_hover_text(size.label())
+                        .clicked()
+                    {
+                        self.editor.set_size(size);
+                        refocus = true;
+                    }
+                }
+
+                ui.separator();
+
+                for &(name, color) in COLOR_PALETTE {
+                    let selected = active.color == color;
+                    let swatch_color = match color {
+                        Some([r, g, b]) => Color32::from_rgb(r, g, b),
+                        None => ui.visuals().strong_text_color(),
+                    };
+                    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                    let resp = resp.on_hover_text(name).on_hover_cursor(CursorIcon::PointingHand);
+                    let center = rect.center();
+                    ui.painter().circle_filled(center, 6.0, swatch_color);
+                    if selected || resp.hovered() {
+                        let stroke = if selected {
+                            Stroke::new(2.0, ui.visuals().selection.bg_fill)
+                        } else {
+                            ui.visuals().widgets.hovered.bg_stroke
+                        };
+                        ui.painter().circle_stroke(center, 8.0, stroke);
+                    }
+                    if resp.clicked() {
+                        self.editor.set_color(color);
+                        refocus = true;
+                    }
+                }
+
+                ui.separator();
+
+                if ui
+                    .button("Clear fmt")
+                    .on_hover_text("Clear formatting")
+                    .clicked()
+                {
+                    self.editor.clear_formatting();
+                    refocus = true;
+                }
+            });
+
+            if refocus {
+                self.editor.request_focus = true;
+            }
+
+            ui.add_space(4.0);
+
+            // Live WYSIWYG multiline text editor.
+            let prev_snapshot = self.editor.doc.clone();
+            let typing_style = self.editor.typing_style;
+            let mut layouter =
+                move |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+                    let s = buf.as_str();
+                    let job = if s == prev_snapshot.text {
+                        prev_snapshot.to_layout_job(ui.visuals(), 14.0, wrap_width, None, None)
+                    } else {
+                        let mut preview = prev_snapshot.clone();
+                        preview.text = s.to_owned();
+                        preview.reconcile_edit(&prev_snapshot.text, typing_style);
+                        preview.to_layout_job(ui.visuals(), 14.0, wrap_width, None, None)
+                    };
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
+
+            let mut output_focus = false;
+            let mut cursor_bytes = None;
+            egui::ScrollArea::vertical()
+                .id_salt("editor_scroll")
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    let edit = egui::TextEdit::multiline(&mut self.editor.doc.text)
+                        .id_salt("rich_text_input")
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(5)
+                        .hint_text("Write formatted text…")
+                        .layouter(&mut layouter);
+                    let output = edit.show(ui);
+                    if self.editor.request_focus {
+                        output.response.request_focus();
+                        self.editor.request_focus = false;
+                    }
+                    output_focus = output.response.has_focus();
+                    if let Some(range) = output.cursor_range {
+                        let [a, b] = range.sorted_cursors();
+                        let start = char_idx_to_byte(&self.editor.doc.text, a.index.into());
+                        let end = char_idx_to_byte(&self.editor.doc.text, b.index.into());
+                        cursor_bytes = Some((start, end));
+                    }
+                });
+
+            self.editor.sync_after_edit();
+            self.editor.has_focus = output_focus;
+            if output_focus {
+                self.editor.update_cursor(cursor_bytes);
+            }
+        });
+
+        if submit {
+            self.submit_editor();
+        }
+    }
+
+    fn submit_editor(&mut self) {
+        if self.editor.doc.is_empty() {
+            return;
+        }
+        let doc = std::mem::take(&mut self.editor.doc);
+        let content = if doc.is_plain() {
+            Content::Text(doc.text.into())
+        } else {
+            Content::RichText(Arc::new(doc))
+        };
+        self.add(content);
+        self.save();
+        self.editor.clear();
+        self.info("Added.");
     }
 
     fn draw_list(&mut self, ui: &mut Ui) {
@@ -651,6 +945,18 @@ impl App {
                 (
                     format!(
                         "Text, {chars} character{}",
+                        if chars == 1 { "" } else { "s" }
+                    ),
+                    summary,
+                )
+            }
+            Content::RichText(doc) => {
+                let summary: String = doc.text.chars().take(80).collect();
+                draw_rich_text(ui, body, doc);
+                let chars = doc.text.chars().count();
+                (
+                    format!(
+                        "Rich text, {chars} character{}",
                         if chars == 1 { "" } else { "s" }
                     ),
                     summary,
@@ -971,6 +1277,14 @@ fn draw_text(ui: &Ui, body: Rect, text: &str) {
     ui.painter()
         .with_clip_rect(body.intersect(ui.clip_rect()))
         .galley(body.min, galley, color);
+}
+
+fn draw_rich_text(ui: &Ui, body: Rect, doc: &RichTextDoc) {
+    let job = doc.to_layout_job(ui.visuals(), 14.0, body.width(), Some(800), Some(4));
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    ui.painter()
+        .with_clip_rect(body.intersect(ui.clip_rect()))
+        .galley(body.min, galley, ui.visuals().strong_text_color());
 }
 
 fn unix_time() -> u64 {
@@ -1330,6 +1644,63 @@ mod tests {
             panic!()
         };
         assert_eq!(password.as_str(), "older entry");
+        ui.close();
+    }
+
+    #[test]
+    fn rich_text_editor_collapses_formats_and_persists() {
+        let dir = TempDir::new("richtext");
+        let mut ui = Ui::new(&dir.0);
+
+        // Collapsed by default.
+        assert!(!ui.app.editor.open);
+        assert!(ui.sees("▸ Rich text editor"));
+        assert!(!ui.sees("Add to store"));
+
+        // Expand the drawer.
+        ui.click("▸ Rich text editor");
+        assert!(ui.app.editor.open);
+        assert!(ui.sees("▾ Rich text editor"));
+        assert!(ui.sees("Add to store"));
+
+        // Toggle Bold, type text, then toggle Bold off and type more.
+        ui.click("B");
+        ui.write("Hello");
+        ui.settle();
+        ui.click("B");
+        ui.write(" world");
+        ui.settle();
+
+        assert_eq!(ui.app.editor.doc.text, "Hello world");
+        assert!(ui.app.editor.doc.style_at(0).bold);
+        assert!(!ui.app.editor.doc.style_at(6).bold);
+
+        // Collapsing preserves the draft.
+        ui.click("▾ Rich text editor");
+        assert!(!ui.app.editor.open);
+        assert!(ui.sees("(draft)"));
+        ui.click("▸ Rich text editor");
+        assert_eq!(ui.app.editor.doc.text, "Hello world");
+
+        // Add to store creates a RichText item and clears the editor.
+        ui.click("Add to store");
+        assert!(ui.app.editor.doc.is_empty());
+        assert_eq!(ui.app.items.len(), 1);
+        assert!(ui.sees("Rich text, 11 characters"));
+        let Content::RichText(doc) = &ui.app.items[0].content else {
+            panic!("expected rich text item");
+        };
+        assert_eq!(doc.text, "Hello world");
+        assert!(doc.style_at(0).bold);
+        assert!(!doc.style_at(6).bold);
+        ui.close();
+
+        // Reloading from disk preserves the rich text item and starts collapsed.
+        let ui = Ui::new(&dir.0);
+        assert!(!ui.app.editor.open);
+        assert_eq!(ui.app.items.len(), 1);
+        assert!(ui.sees("Hello world"));
+        assert!(ui.sees("Rich text, 11 characters"));
         ui.close();
     }
 }
