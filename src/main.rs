@@ -36,7 +36,7 @@ fn icon() -> egui::IconData {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([480.0, 680.0])
+            .with_inner_size(app::DEFAULT_WINDOW_SIZE)
             .with_min_inner_size([360.0, 320.0])
             .with_icon(icon()),
         // egui would flatten GIFs and ignore copied files, so we take over Ctrl+V.

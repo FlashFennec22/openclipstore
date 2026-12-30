@@ -21,6 +21,7 @@ use crate::richtext::{
 };
 use crate::store::{self, Content, Item, LoadError, Loaded, SaveJob, Vault};
 
+pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [540.0, 700.0];
 const CARD_HEIGHT: f32 = 124.0;
 /// How long the "Copied" badge stays, in seconds.
 const BADGE_TIME: f64 = 1.5;
@@ -611,7 +612,11 @@ impl App {
 
     fn draw_editor_drawer(&mut self, ui: &mut Ui, frame: egui::Frame) {
         let mut submit = false;
-        egui::Panel::bottom("editor").frame(frame).show(ui, |ui| {
+        let mut panel = egui::Panel::bottom("editor").frame(frame);
+        if self.editor.open {
+            panel = panel.default_size(260.0);
+        }
+        panel.show(ui, |ui| {
             // Header row: toggle button + actions when expanded.
             ui.horizontal(|ui| {
                 let toggle_label = if self.editor.open {
@@ -824,6 +829,8 @@ impl App {
             let mut cursor_bytes = None;
             egui::ScrollArea::vertical()
                 .id_salt("editor_scroll")
+                .auto_shrink([false, true])
+                .min_scrolled_height(104.0)
                 .max_height(150.0)
                 .show(ui, |ui| {
                     let edit = egui::TextEdit::multiline(&mut self.editor.doc.text)
@@ -1345,7 +1352,10 @@ mod tests {
         fn frame(&mut self, events: Vec<Event>, close: bool) {
             self.time += 0.05;
             let mut raw = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 680.0))),
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    vec2(DEFAULT_WINDOW_SIZE[0], DEFAULT_WINDOW_SIZE[1]),
+                )),
                 time: Some(self.time),
                 events,
                 ..Default::default()
@@ -1701,6 +1711,55 @@ mod tests {
         assert_eq!(ui.app.items.len(), 1);
         assert!(ui.sees("Hello world"));
         assert!(ui.sees("Rich text, 11 characters"));
+        ui.close();
+    }
+
+    #[test]
+    fn editor_drawer_fits_toolbar_on_one_row_and_does_not_clip_input() {
+        let dir = TempDir::new("editor_layout");
+        let mut ui = Ui::new(&dir.0);
+        ui.click("▸ Rich text editor");
+
+        let rect_of = |ui: &Ui, label: &str| {
+            ui.texts
+                .iter()
+                .rev()
+                .find(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("missing {label:?}"))
+                .1
+        };
+
+        // Every formatting control should sit on a single row at the default window width.
+        let bold = rect_of(&ui, "B");
+        let clear_fmt = rect_of(&ui, "Clear fmt");
+        assert!(
+            (bold.center().y - clear_fmt.center().y).abs() < 4.0,
+            "toolbar wrapped: B at y={:.1}, Clear fmt at y={:.1}",
+            bold.center().y,
+            clear_fmt.center().y,
+        );
+
+        // The 5-row text box (~84px) + panel margins (~16px) should fit comfortably above the
+        // status bar without being clipped to egui's 64px default ScrollArea min height.
+        let hint = rect_of(&ui, "Write formatted text…");
+        let status = rect_of(&ui, "0 items, 0 B");
+        let space_below_hint = status.min.y - hint.min.y;
+        assert!(
+            space_below_hint >= 95.0,
+            "editor input looks vertically cramped: only {space_below_hint:.1}px between hint and status bar",
+        );
+
+        // Typing multiple lines should let the editor grow comfortably within max_height.
+        ui.write("line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7");
+        ui.settle();
+        let text = rect_of(&ui, "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7");
+        let status = rect_of(&ui, "0 items, 0 B");
+        let grown_space = status.min.y - text.min.y;
+        assert!(
+            grown_space > space_below_hint,
+            "editor should expand as lines are added (before={space_below_hint:.1}, after={grown_space:.1})",
+        );
+
         ui.close();
     }
 }
